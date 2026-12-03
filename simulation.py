@@ -11,7 +11,7 @@ WIDTH, HEIGHT = 800, 600
 GRID_SIZE = 15.0  # 기본 그리드 크기 (줌에 따라 변경됨)
 COLS = 100
 ROWS = 100
-FPS = 30
+FPS = 60
 
 # 색상 (Colors)
 COLOR_BG = (20, 20, 20)
@@ -205,6 +205,23 @@ def build_distance_map(grid, despawner_coords):
     return distance_map
 
 
+def build_diffusion_edges(grid):
+    edges = []
+
+    for x in range(COLS):
+        for y in range(ROWS):
+            if grid[x][y] == 7:
+                continue
+
+            index = x * ROWS + y
+            if x + 1 < COLS and grid[x + 1][y] != 7:
+                edges.append((index, index + ROWS))
+            if y + 1 < ROWS and grid[x][y + 1] != 7:
+                edges.append((index, index + 1))
+
+    return edges
+
+
 # =========================================================
 # 렌더링 (Rendering)
 # =========================================================
@@ -246,14 +263,15 @@ def draw_world(
         (int(grid_size) + 1, int(grid_size) + 1),
         pygame.SRCALPHA,
     )
+    start_x = max(0, int(-camera_x / grid_size))
+    start_y = max(0, int(-camera_y / grid_size))
+    end_x = max(start_x, min(COLS, int((WIDTH - camera_x) / grid_size) + 1))
+    end_y = max(start_y, min(ROWS, int((HEIGHT - camera_y) / grid_size) + 1))
 
-    for x in range(COLS):
-        for y in range(ROWS):
+    for x in range(start_x, end_x):
+        for y in range(start_y, end_y):
             rx = camera_x + x * grid_size
             ry = camera_y + y * grid_size
-
-            if rx + grid_size < 0 or rx > WIDTH or ry + grid_size < 0 or ry > HEIGHT:
-                continue
 
             rect = pygame.Rect(
                 int(rx),
@@ -282,7 +300,7 @@ def draw_world(
             else:
                 pygame.draw.rect(screen, COLOR_GRID, rect, 1)
 
-            concentration = concentrations[x][y]
+            concentration = concentrations[x * ROWS + y]
             if concentration > 0:
                 alpha = min(220, int(220 * concentration))
                 overlay.fill((*substance_color, alpha))
@@ -303,7 +321,7 @@ def draw_world(
 
 
 def apply_active_pumps(concentration, grid, active_pumps):
-    changes = [[0.0 for _ in range(ROWS)] for _ in range(COLS)]
+    updated = concentration.copy()
 
     for pump in active_pumps:
         target_x = pump.x + pump.dx
@@ -311,39 +329,24 @@ def apply_active_pumps(concentration, grid, active_pumps):
         if not in_bounds(target_x, target_y) or grid[target_x][target_y] == 7:
             continue
 
-        amount = concentration[pump.x][pump.y] * PUMP_TRANSFER_RATE
-        changes[pump.x][pump.y] -= amount
-        changes[target_x][target_y] += amount
+        source_index = pump.x * ROWS + pump.y
+        target_index = target_x * ROWS + target_y
+        amount = concentration[source_index] * PUMP_TRANSFER_RATE
+        updated[source_index] -= amount
+        updated[target_index] += amount
+    return updated
 
-    for x in range(COLS):
-        for y in range(ROWS):
-            concentration[x][y] += changes[x][y]
 
+def diffuse_concentration(concentration, diffusion_edges):
+    updated = concentration.copy()
 
-def diffuse_concentration(concentration, grid):
-    changes = [[0.0 for _ in range(ROWS)] for _ in range(COLS)]
-
-    for x in range(COLS):
-        for y in range(ROWS):
-            if grid[x][y] == 7:
-                continue
-
-            for dx, dy in ((1, 0), (0, 1)):
-                nx = x + dx
-                ny = y + dy
-                if not in_bounds(nx, ny) or grid[nx][ny] == 7:
-                    continue
-
-                transfer = (
-                    concentration[x][y] - concentration[nx][ny]
-                ) * DIFFUSION_RATE
-                changes[x][y] -= transfer
-                changes[nx][ny] += transfer
-
-    return [
-        [concentration[x][y] + changes[x][y] for y in range(ROWS)]
-        for x in range(COLS)
-    ]
+    for source_index, target_index in diffusion_edges:
+        transfer = (
+            concentration[source_index] - concentration[target_index]
+        ) * DIFFUSION_RATE
+        updated[source_index] -= transfer
+        updated[target_index] += transfer
+    return updated
 
 
 def update_concentration(
@@ -353,15 +356,19 @@ def update_concentration(
     despawner_coords,
     active_pumps,
     source_rate,
+    diffusion_edges,
 ):
     for x, y in spawner_coords:
-        concentration[x][y] += min(source_rate, max(0.0, 1.0 - concentration[x][y]))
+        index = x * ROWS + y
+        concentration[index] += min(
+            source_rate, max(0.0, 1.0 - concentration[index])
+        )
 
-    apply_active_pumps(concentration, grid, active_pumps)
-    concentration = diffuse_concentration(concentration, grid)
+    concentration = apply_active_pumps(concentration, grid, active_pumps)
+    concentration = diffuse_concentration(concentration, diffusion_edges)
 
     for x, y in despawner_coords:
-        concentration[x][y] = 0.0
+        concentration[x * ROWS + y] = 0.0
 
     return concentration
 
@@ -412,9 +419,10 @@ def run_simulation():
         grid,
         despawner_coords,
     )
+    diffusion_edges = build_diffusion_edges(grid)
 
-    glucose_concentration = [[0.0 for _ in range(ROWS)] for _ in range(COLS)]
-    sodium_concentration = [[0.0 for _ in range(ROWS)] for _ in range(COLS)]
+    glucose_concentration = [0.0] * (COLS * ROWS)
+    sodium_concentration = [0.0] * (COLS * ROWS)
     running = True
     selected_substance = "glucose"
 
@@ -476,6 +484,7 @@ def run_simulation():
             despawner_coords,
             active_pumps,
             GLUCOSE_SOURCE_RATE,
+            diffusion_edges,
         )
         sodium_concentration = update_concentration(
             sodium_concentration,
@@ -484,6 +493,7 @@ def run_simulation():
             despawner_coords,
             active_pumps,
             SODIUM_SOURCE_RATE,
+            diffusion_edges,
         )
 
         concentrations = (
