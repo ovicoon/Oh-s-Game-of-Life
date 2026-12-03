@@ -18,4 +18,5 @@ Water is stored per blood-flow cell, supplied at substance spawners, and
 removed at despawners. Narrower channels have less capacity, so accumulated
 water raises local pressure. Pressure-driven water and solute movement follows
 blood flow or moves sideways; it never flows upstream. Water pressure is not
-visualized.
+shown as a color overlay. Hover over a grid cell to inspect its object, salt
+and glucose concentrations, and water pressure.

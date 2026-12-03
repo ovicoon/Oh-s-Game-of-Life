@@ -273,6 +273,9 @@ def build_pressure_model(grid, distance_map):
             # The same water volume creates more pressure in a narrower channel.
             capacities[index] = 1.0 + len(side_neighbors)
             forward_x, forward_y = x + flow_dx, y + flow_dy
+            if not is_flow_cell(forward_x, forward_y):
+                continue
+
             forward_index = forward_x * ROWS + forward_y
             blood_flow_edges.append((index, forward_index))
             for nx, ny in [(forward_x, forward_y)] + side_neighbors:
@@ -309,20 +312,97 @@ def draw_direction_triangle(screen, x, y, dx, dy, camera_x, camera_y, grid_size)
     pygame.draw.polygon(screen, (40, 40, 40), [tip, left, right])
 
 
+def draw_hover_tooltip(
+    screen,
+    grid,
+    distance_map,
+    glucose_concentration,
+    sodium_concentration,
+    water,
+    water_capacities,
+    font,
+    mouse_pos,
+    camera_x,
+    camera_y,
+    grid_size,
+):
+    mouse_x, mouse_y = mouse_pos
+    if not (0 <= mouse_x < WIDTH and 0 <= mouse_y < HEIGHT):
+        return
+
+    x = int((mouse_x - camera_x) // grid_size)
+    y = int((mouse_y - camera_y) // grid_size)
+    if not in_bounds(x, y):
+        return
+
+    cell_type = grid[x][y]
+    cell_names = {
+        0: "Blood vessel" if distance_map[x][y] != float("inf") else "Empty space",
+        1: "Cell membrane",
+        2: "Glucose spawner",
+        3: "Salt spawner",
+        4: "Despawner",
+        5: "Pump",
+        6: "Active pump",
+        7: "Solid wall",
+    }
+    index = x * ROWS + y
+    capacity = water_capacities[index]
+    water_pressure = water[index] / capacity if capacity > 0 else 0.0
+    lines = [
+        f"Object: {cell_names[cell_type]}",
+        f"Salt concentration: {sodium_concentration[index]:.3f}",
+        f"Glucose concentration: {glucose_concentration[index]:.3f}",
+        f"Water pressure: {water_pressure:.3f}",
+    ]
+
+    rendered_lines = [font.render(line, True, (245, 245, 245)) for line in lines]
+    padding = 8
+    line_height = max(line.get_height() for line in rendered_lines)
+    tooltip_width = max(line.get_width() for line in rendered_lines) + padding * 2
+    tooltip_height = line_height * len(rendered_lines) + padding * 2
+    tooltip_x = mouse_x + 12
+    tooltip_y = mouse_y + 12
+    if tooltip_x + tooltip_width > WIDTH:
+        tooltip_x = mouse_x - tooltip_width - 12
+    if tooltip_y + tooltip_height > HEIGHT:
+        tooltip_y = mouse_y - tooltip_height - 12
+    tooltip_x = max(0, tooltip_x)
+    tooltip_y = max(0, tooltip_y)
+
+    tooltip_rect = pygame.Rect(tooltip_x, tooltip_y, tooltip_width, tooltip_height)
+    pygame.draw.rect(screen, (24, 24, 30), tooltip_rect)
+    pygame.draw.rect(screen, (210, 210, 220), tooltip_rect, 1)
+    for line_index, rendered_line in enumerate(rendered_lines):
+        screen.blit(
+            rendered_line,
+            (tooltip_x + padding, tooltip_y + padding + line_index * line_height),
+        )
+
+
 def draw_world(
     screen,
     grid,
     distance_map,
     active_pump_map,
-    concentrations,
+    glucose_concentration,
+    sodium_concentration,
+    water,
+    water_capacities,
     selected_substance,
     font,
+    tooltip_font,
     camera_x,
     camera_y,
     grid_size,
 ):
     screen.fill(COLOR_BG)
     substance_color = COLOR_GLUCOSE if selected_substance == "glucose" else COLOR_SODIUM
+    concentrations = (
+        glucose_concentration
+        if selected_substance == "glucose"
+        else sodium_concentration
+    )
     overlay = pygame.Surface(
         (int(grid_size) + 1, int(grid_size) + 1),
         pygame.SRCALPHA,
@@ -381,11 +461,27 @@ def draw_world(
     pygame.draw.rect(screen, COLOR_BG, (8, 8, 150, 28))
     screen.blit(font.render(f"Showing: {label}", True, (235, 235, 235)), (12, 12))
 
+    draw_hover_tooltip(
+        screen,
+        grid,
+        distance_map,
+        glucose_concentration,
+        sodium_concentration,
+        water,
+        water_capacities,
+        tooltip_font,
+        pygame.mouse.get_pos(),
+        camera_x,
+        camera_y,
+        grid_size,
+    )
+
     pygame.display.flip()
 
 
 def apply_active_pumps(concentration, grid, active_pumps):
     updated = concentration.copy()
+    changes = [0.0] * len(concentration)
 
     for pump in active_pumps:
         target_x = pump.x + pump.dx
@@ -395,9 +491,19 @@ def apply_active_pumps(concentration, grid, active_pumps):
 
         source_index = pump.x * ROWS + pump.y
         target_index = target_x * ROWS + target_y
-        amount = concentration[source_index] * PUMP_TRANSFER_RATE
-        updated[source_index] -= amount
-        updated[target_index] += amount
+        available = max(
+            0.0,
+            concentration[source_index] + changes[source_index],
+        )
+        amount = min(
+            available * PUMP_TRANSFER_RATE,
+            available,
+        )
+        changes[source_index] -= amount
+        changes[target_index] += amount
+
+    for index, change in enumerate(changes):
+        updated[index] = max(0.0, min(1.0, updated[index] + change))
     return updated
 
 
@@ -463,18 +569,24 @@ def advance_water(
 def apply_flow_transport(concentration, water, flows):
     updated = concentration.copy()
     changes = [0.0] * len(concentration)
+    remaining = [max(0.0, value) for value in concentration]
 
     for source_index, target_index, water_amount in flows:
         source_water = water[source_index]
         if source_water <= 0:
             continue
 
-        amount = concentration[source_index] * water_amount / source_water
+        desired_amount = concentration[source_index] * water_amount / source_water
+        amount = min(desired_amount, remaining[source_index])
+        if amount <= 0:
+            continue
+
         changes[source_index] -= amount
         changes[target_index] += amount
+        remaining[source_index] -= amount
 
     for index, change in enumerate(changes):
-        updated[index] += change
+        updated[index] = max(0.0, min(1.0, updated[index] + change))
     return updated
 
 
@@ -502,6 +614,9 @@ def update_concentration(
 
     for x, y in despawner_coords:
         concentration[x * ROWS + y] = 0.0
+
+    for index in range(len(concentration)):
+        concentration[index] = max(0.0, min(1.0, concentration[index]))
 
     return concentration
 
@@ -571,6 +686,7 @@ def run_simulation():
 
     grid_size = 15.0
     font = pygame.font.Font(None, 24)
+    tooltip_font = pygame.font.Font(None, 20)
     camera_x = 0.0
     camera_y = 0.0
     panning = False
@@ -661,20 +777,18 @@ def run_simulation():
             pressure_flows,
         )
 
-        concentrations = (
-            glucose_concentration
-            if selected_substance == "glucose"
-            else sodium_concentration
-        )
-
         draw_world(
             screen,
             grid,
             distance_map,
             active_pump_map,
-            concentrations,
+            glucose_concentration,
+            sodium_concentration,
+            water,
+            water_capacities,
             selected_substance,
             font,
+            tooltip_font,
             camera_x,
             camera_y,
             grid_size,
