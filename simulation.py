@@ -642,7 +642,6 @@ def run_simulation():
     glucose_spawner_coords = []
     sodium_spawner_coords = []
     despawner_coords = []
-    water_pump_coords = []
 
     for x in range(COLS):
         for y in range(ROWS):
@@ -653,8 +652,6 @@ def run_simulation():
                 sodium_spawner_coords.append((x, y))
             elif cell_type == 4:
                 despawner_coords.append((x, y))
-            elif cell_type == 5:
-                water_pump_coords.append((x, y))
 
     if not glucose_spawner_coords and not sodium_spawner_coords:
         glucose_spawner_coords.append((0, ROWS // 2))
@@ -679,7 +676,8 @@ def run_simulation():
     glucose_concentration = [0.0] * (COLS * ROWS)
     sodium_concentration = [0.0] * (COLS * ROWS)
     water = [1.0 if capacity > 0 else 0.0 for capacity in water_capacities]
-    water_source_indices = [x * ROWS + y for x, y in water_pump_coords]
+    water_source_coords = sorted(set(glucose_spawner_coords + sodium_spawner_coords))
+    water_source_indices = [x * ROWS + y for x, y in water_source_coords]
     water_sink_indices = [x * ROWS + y for x, y in despawner_coords]
     for index in water_sink_indices:
         water[index] = 0.0
