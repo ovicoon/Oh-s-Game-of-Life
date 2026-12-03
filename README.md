@@ -14,9 +14,10 @@ including on cells and other map objects.
 
 Press **G** to view glucose or **H** to view salt.
 
-Water is stored per blood-flow cell, supplied at substance spawners, and
-removed at despawners. Narrower channels have less capacity, so accumulated
-water raises local pressure. Pressure-driven water and solute movement follows
-blood flow or moves sideways; it never flows upstream. Water pressure is not
-shown as a color overlay. Hover over a grid cell to inspect its object, salt
-and glucose concentrations, and water pressure.
+Water is stored per blood-flow cell, supplied by regular pumps (not active
+pumps or substance spawners), and removed at despawners. Narrower channels
+have less capacity, so accumulated water raises local pressure.
+Pressure-driven water and solute movement follows blood flow or moves sideways;
+it never flows upstream. Water pressure is not shown as a color overlay. Hover
+over a grid cell to inspect its object, salt and glucose concentrations, and
+water pressure.
