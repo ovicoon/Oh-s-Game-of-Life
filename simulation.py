@@ -46,6 +46,9 @@ DIRECTION_MAP = {
 DEFAULT_ACTIVE_PUMP_DIRECTION = "right"
 DIFFUSION_RATE = 0.2
 PUMP_TRANSFER_RATE = 0.3
+WATER_SOURCE_RATE = 0.1
+BASE_BLOOD_FLOW_RATE = 0.1
+PRESSURE_FLOW_RATE = 0.15
 
 # 생성기 농도 공급량 (Concentration added per frame)
 SODIUM_SOURCE_RATE = 0.3
@@ -222,6 +225,69 @@ def build_diffusion_edges(grid):
     return edges
 
 
+def build_pressure_model(grid, distance_map):
+    capacities = [0.0] * (COLS * ROWS)
+    flow_directions = [(0, 0)] * (COLS * ROWS)
+    flow_edges = []
+    blood_flow_edges = []
+
+    def is_flow_cell(x, y):
+        return (
+            in_bounds(x, y)
+            and grid[x][y] not in (1, 7)
+            and distance_map[x][y] != float("inf")
+        )
+
+    for x in range(COLS):
+        for y in range(ROWS):
+            if not is_flow_cell(x, y):
+                continue
+
+            index = x * ROWS + y
+            current_distance = distance_map[x][y]
+            if current_distance == 0:
+                capacities[index] = 1.0
+                continue
+
+            best_distance = current_distance
+            for dx, dy in DIRECTIONS_4:
+                nx, ny = x + dx, y + dy
+                if is_flow_cell(nx, ny) and distance_map[nx][ny] < best_distance:
+                    best_distance = distance_map[nx][ny]
+                    flow_directions[index] = (dx, dy)
+
+    for x in range(COLS):
+        for y in range(ROWS):
+            index = x * ROWS + y
+            flow_dx, flow_dy = flow_directions[index]
+            if flow_dx == 0 and flow_dy == 0:
+                continue
+
+            side_directions = ((-flow_dy, flow_dx), (flow_dy, -flow_dx))
+            side_neighbors = []
+            for dx, dy in side_directions:
+                nx, ny = x + dx, y + dy
+                if is_flow_cell(nx, ny):
+                    side_neighbors.append((nx, ny))
+
+            # The same water volume creates more pressure in a narrower channel.
+            capacities[index] = 1.0 + len(side_neighbors)
+            forward_x, forward_y = x + flow_dx, y + flow_dy
+            forward_index = forward_x * ROWS + forward_y
+            blood_flow_edges.append((index, forward_index))
+            for nx, ny in [(forward_x, forward_y)] + side_neighbors:
+                target_index = nx * ROWS + ny
+                target_dx, target_dy = flow_directions[target_index]
+                move_dx, move_dy = nx - x, ny - y
+                if (
+                    distance_map[nx][ny] == 0
+                    or move_dx * target_dx + move_dy * target_dy >= 0
+                ):
+                    flow_edges.append((index, target_index))
+
+    return capacities, flow_edges, blood_flow_edges
+
+
 # =========================================================
 # 렌더링 (Rendering)
 # =========================================================
@@ -256,9 +322,7 @@ def draw_world(
     grid_size,
 ):
     screen.fill(COLOR_BG)
-    substance_color = (
-        COLOR_GLUCOSE if selected_substance == "glucose" else COLOR_SODIUM
-    )
+    substance_color = COLOR_GLUCOSE if selected_substance == "glucose" else COLOR_SODIUM
     overlay = pygame.Surface(
         (int(grid_size) + 1, int(grid_size) + 1),
         pygame.SRCALPHA,
@@ -349,6 +413,71 @@ def diffuse_concentration(concentration, diffusion_edges):
     return updated
 
 
+def advance_water(
+    water,
+    source_indices,
+    sink_indices,
+    capacities,
+    flow_edges,
+    blood_flow_edges,
+):
+    available_water = water.copy()
+    for index in source_indices:
+        if capacities[index] > 0:
+            available_water[index] = min(
+                capacities[index],
+                available_water[index] + WATER_SOURCE_RATE,
+            )
+
+    blood_water = available_water.copy()
+    blood_flows = []
+    for source_index, target_index in blood_flow_edges:
+        amount = available_water[source_index] * BASE_BLOOD_FLOW_RATE
+        blood_flows.append((source_index, target_index, amount))
+        blood_water[source_index] -= amount
+        blood_water[target_index] += amount
+
+    pressure = [0.0] * len(water)
+    for index, capacity in enumerate(capacities):
+        if capacity > 0:
+            pressure[index] = blood_water[index] / capacity
+
+    updated = blood_water.copy()
+    pressure_flows = []
+    for source_index, target_index in flow_edges:
+        pressure_difference = pressure[source_index] - pressure[target_index]
+        if pressure_difference <= 0:
+            continue
+
+        amount = pressure_difference * PRESSURE_FLOW_RATE
+        pressure_flows.append((source_index, target_index, amount))
+        updated[source_index] -= amount
+        updated[target_index] += amount
+
+    for index in sink_indices:
+        updated[index] = 0.0
+
+    return updated, available_water, blood_flows, blood_water, pressure_flows
+
+
+def apply_flow_transport(concentration, water, flows):
+    updated = concentration.copy()
+    changes = [0.0] * len(concentration)
+
+    for source_index, target_index, water_amount in flows:
+        source_water = water[source_index]
+        if source_water <= 0:
+            continue
+
+        amount = concentration[source_index] * water_amount / source_water
+        changes[source_index] -= amount
+        changes[target_index] += amount
+
+    for index, change in enumerate(changes):
+        updated[index] += change
+    return updated
+
+
 def update_concentration(
     concentration,
     grid,
@@ -357,14 +486,18 @@ def update_concentration(
     active_pumps,
     source_rate,
     diffusion_edges,
+    blood_water,
+    blood_flows,
+    pressure_water,
+    pressure_flows,
 ):
     for x, y in spawner_coords:
         index = x * ROWS + y
-        concentration[index] += min(
-            source_rate, max(0.0, 1.0 - concentration[index])
-        )
+        concentration[index] += min(source_rate, max(0.0, 1.0 - concentration[index]))
 
     concentration = apply_active_pumps(concentration, grid, active_pumps)
+    concentration = apply_flow_transport(concentration, blood_water, blood_flows)
+    concentration = apply_flow_transport(concentration, pressure_water, pressure_flows)
     concentration = diffuse_concentration(concentration, diffusion_edges)
 
     for x, y in despawner_coords:
@@ -420,9 +553,19 @@ def run_simulation():
         despawner_coords,
     )
     diffusion_edges = build_diffusion_edges(grid)
+    water_capacities, pressure_edges, blood_flow_edges = build_pressure_model(
+        grid,
+        distance_map,
+    )
 
     glucose_concentration = [0.0] * (COLS * ROWS)
     sodium_concentration = [0.0] * (COLS * ROWS)
+    water = [1.0 if capacity > 0 else 0.0 for capacity in water_capacities]
+    water_source_coords = sorted(set(glucose_spawner_coords + sodium_spawner_coords))
+    water_source_indices = [x * ROWS + y for x, y in water_source_coords]
+    water_sink_indices = [x * ROWS + y for x, y in despawner_coords]
+    for index in water_sink_indices:
+        water[index] = 0.0
     running = True
     selected_substance = "glucose"
 
@@ -477,6 +620,20 @@ def run_simulation():
                     camera_y += dy
                     pan_start_pos = (mx, my)
 
+        (
+            water,
+            blood_water,
+            blood_flows,
+            pressure_water,
+            pressure_flows,
+        ) = advance_water(
+            water,
+            water_source_indices,
+            water_sink_indices,
+            water_capacities,
+            pressure_edges,
+            blood_flow_edges,
+        )
         glucose_concentration = update_concentration(
             glucose_concentration,
             grid,
@@ -485,6 +642,10 @@ def run_simulation():
             active_pumps,
             GLUCOSE_SOURCE_RATE,
             diffusion_edges,
+            blood_water,
+            blood_flows,
+            pressure_water,
+            pressure_flows,
         )
         sodium_concentration = update_concentration(
             sodium_concentration,
@@ -494,6 +655,10 @@ def run_simulation():
             active_pumps,
             SODIUM_SOURCE_RATE,
             diffusion_edges,
+            blood_water,
+            blood_flows,
+            pressure_water,
+            pressure_flows,
         )
 
         concentrations = (
