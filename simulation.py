@@ -1,7 +1,6 @@
 from collections import deque
 import json
 from pathlib import Path
-import random
 import pygame
 
 # =========================================================
@@ -26,7 +25,7 @@ COLOR_PUMP = (155, 89, 182)
 COLOR_ACTIVE_PUMP = (52, 152, 219)
 COLOR_SOLID_WALL = (70, 70, 80)
 
-# 물질별 색상 구분 (Substance Colors)
+# 농도 시각화 색상 (Concentration Colors)
 COLOR_SODIUM = (241, 196, 15)  # 소금/나트륨 (노란색)
 COLOR_GLUCOSE = (52, 152, 219)  # 포도당 (파란색)
 
@@ -45,23 +44,17 @@ DIRECTION_MAP = {
 }
 
 DEFAULT_ACTIVE_PUMP_DIRECTION = "right"
-CELL_PASS_PROBABILITY = 0.4
+DIFFUSION_RATE = 0.2
+PUMP_TRANSFER_RATE = 0.3
 
-# 생성기 확률 설정 (Spawner Probability Constants)
-SODIUM_SPAWN_PROBABILITY = 0.3
-GLUCOSE_SPAWN_PROBABILITY = 0.01
+# 생성기 농도 공급량 (Concentration added per frame)
+SODIUM_SOURCE_RATE = 0.3
+GLUCOSE_SOURCE_RATE = 0.01
 
 
 # =========================================================
 # 클래스 (Classes)
 # =========================================================
-
-
-class Substance:
-    def __init__(self, x, y, sub_type):
-        self.x = x
-        self.y = y
-        self.sub_type = sub_type  # "sodium" 또는 "glucose"
 
 
 class ActivePump:
@@ -180,12 +173,11 @@ def load_active_pumps(grid, settings):
 
 
 # =========================================================
-# BFS 경로 계산 (Flow Field Calculation)
+# BFS 거리 계산 (Distance Map Calculation)
 # =========================================================
 
 
-def build_flow_field(grid, despawner_coords):
-    flow_field = [[(0, 0) for _ in range(ROWS)] for _ in range(COLS)]
+def build_distance_map(grid, despawner_coords):
     distance_map = [[float("inf") for _ in range(ROWS)] for _ in range(COLS)]
     queue = deque()
 
@@ -210,29 +202,7 @@ def build_flow_field(grid, despawner_coords):
                 distance_map[nx][ny] = current_distance + 1
                 queue.append((nx, ny))
 
-    for x in range(COLS):
-        for y in range(ROWS):
-            if grid[x][y] == 1 or grid[x][y] == 7:
-                continue
-
-            current_distance = distance_map[x][y]
-            best_direction = (0, 0)
-            min_distance = current_distance
-
-            for dx, dy in DIRECTIONS_4:
-                nx = x + dx
-                ny = y + dy
-
-                if not in_bounds(nx, ny):
-                    continue
-
-                if distance_map[nx][ny] < min_distance:
-                    min_distance = distance_map[nx][ny]
-                    best_direction = (dx, dy)
-
-            flow_field[x][y] = best_direction
-
-    return flow_field, distance_map
+    return distance_map
 
 
 # =========================================================
@@ -261,13 +231,21 @@ def draw_world(
     grid,
     distance_map,
     active_pump_map,
-    substances,
-    show_sodium,
+    concentrations,
+    selected_substance,
+    font,
     camera_x,
     camera_y,
     grid_size,
 ):
     screen.fill(COLOR_BG)
+    substance_color = (
+        COLOR_GLUCOSE if selected_substance == "glucose" else COLOR_SODIUM
+    )
+    overlay = pygame.Surface(
+        (int(grid_size) + 1, int(grid_size) + 1),
+        pygame.SRCALPHA,
+    )
 
     for x in range(COLS):
         for y in range(ROWS):
@@ -299,216 +277,93 @@ def draw_world(
                 pygame.draw.rect(screen, COLOR_PUMP, rect)
             elif cell_type == 6:
                 pygame.draw.rect(screen, COLOR_ACTIVE_PUMP, rect)
-                pump = active_pump_map.get((x, y))
-                if pump is not None:
-                    draw_direction_triangle(
-                        screen, x, y, pump.dx, pump.dy, camera_x, camera_y, grid_size
-                    )
             elif cell_type == 7:
                 pygame.draw.rect(screen, COLOR_SOLID_WALL, rect)
             else:
                 pygame.draw.rect(screen, COLOR_GRID, rect, 1)
 
-    for sub in substances:
-        if sub.sub_type == "sodium" and not show_sodium:
-            continue
+            concentration = concentrations[x][y]
+            if concentration > 0:
+                alpha = min(220, int(220 * concentration))
+                overlay.fill((*substance_color, alpha))
+                screen.blit(overlay, rect.topleft)
 
-        rx = camera_x + sub.x * grid_size
-        ry = camera_y + sub.y * grid_size
+            if cell_type == 6:
+                pump = active_pump_map.get((x, y))
+                if pump is not None:
+                    draw_direction_triangle(
+                        screen, x, y, pump.dx, pump.dy, camera_x, camera_y, grid_size
+                    )
 
-        if rx + grid_size < 0 or rx > WIDTH or ry + grid_size < 0 or ry > HEIGHT:
-            continue
-
-        center = (
-            int(rx + grid_size / 2),
-            int(ry + grid_size / 2),
-        )
-        color = COLOR_SODIUM if sub.sub_type == "sodium" else COLOR_GLUCOSE
-        radius = max(2, int(grid_size // 3))
-        pygame.draw.circle(screen, color, center, radius)
+    label = "Glucose (G)" if selected_substance == "glucose" else "Salt (H)"
+    pygame.draw.rect(screen, COLOR_BG, (8, 8, 150, 28))
+    screen.blit(font.render(f"Showing: {label}", True, (235, 235, 235)), (12, 12))
 
     pygame.display.flip()
 
 
-# =========================================================
-# 이동 알고리즘 (Movement Algorithms)
-# =========================================================
+def apply_active_pumps(concentration, grid, active_pumps):
+    changes = [[0.0 for _ in range(ROWS)] for _ in range(COLS)]
+
+    for pump in active_pumps:
+        target_x = pump.x + pump.dx
+        target_y = pump.y + pump.dy
+        if not in_bounds(target_x, target_y) or grid[target_x][target_y] == 7:
+            continue
+
+        amount = concentration[pump.x][pump.y] * PUMP_TRANSFER_RATE
+        changes[pump.x][pump.y] -= amount
+        changes[target_x][target_y] += amount
+
+    for x in range(COLS):
+        for y in range(ROWS):
+            concentration[x][y] += changes[x][y]
 
 
-def can_normal_pass(grid, x, y):
-    if not in_bounds(x, y):
-        return False
-    cell_type = grid[x][y]
-    if cell_type == 7:  # 단단한 벽
-        return False
-    if cell_type == 1:  # 세포막
-        return random.random() < CELL_PASS_PROBABILITY
-    return True
+def diffuse_concentration(concentration, grid):
+    changes = [[0.0 for _ in range(ROWS)] for _ in range(COLS)]
+
+    for x in range(COLS):
+        for y in range(ROWS):
+            if grid[x][y] == 7:
+                continue
+
+            for dx, dy in ((1, 0), (0, 1)):
+                nx = x + dx
+                ny = y + dy
+                if not in_bounds(nx, ny) or grid[nx][ny] == 7:
+                    continue
+
+                transfer = (
+                    concentration[x][y] - concentration[nx][ny]
+                ) * DIFFUSION_RATE
+                changes[x][y] -= transfer
+                changes[nx][ny] += transfer
+
+    return [
+        [concentration[x][y] + changes[x][y] for y in range(ROWS)]
+        for x in range(COLS)
+    ]
 
 
-def apply_active_pump_if_overlapping(
-    sub,
-    active_pump_map,
-    substance_grid,
-):
-    pump = active_pump_map.get((sub.x, sub.y))
-    if pump is None:
-        return sub.x, sub.y, False
-
-    nx = sub.x + pump.dx
-    ny = sub.y + pump.dy
-
-    if not in_bounds(nx, ny):
-        return sub.x, sub.y, True
-
-    if sub.sub_type == "sodium":
-        for dx, dy in DIRECTIONS_4:
-            check_x = sub.x + dx
-            check_y = sub.y + dy
-            if in_bounds(check_x, check_y):
-                for other_sub in substance_grid[check_x][check_y]:
-                    if other_sub.sub_type == "glucose":
-                        other_sub.x = nx
-                        other_sub.y = ny
-                        break
-
-    return nx, ny, True
-
-
-def move_substance(
-    sub,
+def update_concentration(
+    concentration,
     grid,
-    flow_field,
-    substance_grid,
-    active_pump_map,
+    spawner_coords,
+    despawner_coords,
+    active_pumps,
+    source_rate,
 ):
-    x, y = sub.x, sub.y
+    for x, y in spawner_coords:
+        concentration[x][y] += min(source_rate, max(0.0, 1.0 - concentration[x][y]))
 
-    if grid[x][y] == 4:  # 출구(Despawner)
-        return x, y, False
+    apply_active_pumps(concentration, grid, active_pumps)
+    concentration = diffuse_concentration(concentration, grid)
 
-    nx, ny, used_pump = apply_active_pump_if_overlapping(
-        sub,
-        active_pump_map,
-        substance_grid,
-    )
-    if used_pump:
-        return nx, ny, True
+    for x, y in despawner_coords:
+        concentration[x][y] = 0.0
 
-    flow_dx, flow_dy = flow_field[x][y]
-
-    neighbor_counts = {}
-    total_neighbors = 0
-
-    for dx, dy in DIRECTIONS_4:
-        nx = x + dx
-        ny = y + dy
-
-        if in_bounds(nx, ny):
-            # count = sum(1 for other in substance_grid[nx][ny] if other.sub_type == sub.sub_type) # 같은 종류의 입자만 카운트 할 경우
-            count = len(substance_grid[nx][ny])
-            neighbor_counts[(dx, dy)] = count
-            total_neighbors += count
-        else:
-            neighbor_counts[(dx, dy)] = float("inf")
-
-    valid_moves = []
-    for dx, dy in DIRECTIONS_4:
-        nx = x + dx
-        ny = y + dy
-        if in_bounds(nx, ny) and can_normal_pass(grid, nx, ny):
-            valid_moves.append((dx, dy))
-
-    used_active_pump = False
-
-    if valid_moves:
-        min_count = min(neighbor_counts[move] for move in valid_moves)
-        least_crowded_moves = [
-            move for move in valid_moves if neighbor_counts[move] == min_count
-        ]
-
-        if len(least_crowded_moves) == len(valid_moves) or total_neighbors == 0:
-            if (flow_dx, flow_dy) in valid_moves:
-                chosen_dx, chosen_dy = flow_dx, flow_dy
-            else:
-                chosen_dx, chosen_dy = random.choice(valid_moves)
-        else:
-            if (flow_dx, flow_dy) in least_crowded_moves:
-                chosen_dx, chosen_dy = flow_dx, flow_dy
-            else:
-                chosen_dx, chosen_dy = random.choice(least_crowded_moves)
-
-        nx = x + chosen_dx
-        ny = y + chosen_dy
-
-        adjacent_pump = active_pump_map.get((nx, ny))
-        if (
-            adjacent_pump is not None
-            and adjacent_pump.dx == chosen_dx
-            and adjacent_pump.dy == chosen_dy
-        ):
-            tx = nx + adjacent_pump.dx
-            ty = ny + adjacent_pump.dy
-
-            if in_bounds(tx, ty):
-                if sub.sub_type == "sodium":
-                    moved_glucose_count = 0
-                    max_glucose_to_pull = 2  # 끌고 갈 최대 포도당 개수 설정 (1 또는 2)
-
-                    for dx, dy in DIRECTIONS_4:
-                        check_x = nx + dx
-                        check_y = ny + dy
-                        if in_bounds(check_x, check_y):
-                            # 해당 칸에 있는 포도당들을 확인
-                            for other_sub in list(substance_grid[check_x][check_y]):
-                                if other_sub.sub_type == "glucose":
-                                    # 포도당 위치를 펌프 통과 후 위치(tx, ty)로 변경
-                                    other_sub.x = tx
-                                    other_sub.y = ty
-
-                                    # (참고) substance_grid 관리 방식에 따라 아래처럼 리스트 재배치가 필요할 수 있습니다.
-                                    # substance_grid[check_x][check_y].remove(other_sub)
-                                    # substance_grid[tx][ty].append(other_sub)
-
-                                    moved_glucose_count += 1
-
-                                    # 설정한 개수(예: 2개)만큼 채웠다면 탐색 종료
-                                    if moved_glucose_count >= max_glucose_to_pull:
-                                        break
-                            if moved_glucose_count >= max_glucose_to_pull:
-                                break
-
-                    return tx, ty, True
-
-        x, y = nx, ny
-        sub.x, sub.y = x, y
-        nx_p, ny_p, used_pump = apply_active_pump_if_overlapping(
-            sub,
-            active_pump_map,
-            substance_grid,
-        )
-        if used_pump:
-            return nx_p, ny_p, True
-
-    if grid[x][y] == 4:
-        return x, y, False
-
-    dx, dy = random.choice(DIRECTIONS_4)
-    bx = x + dx
-    by = y + dy
-
-    if can_normal_pass(grid, bx, by):
-        x, y = bx, by
-        sub.x, sub.y = x, y
-        nx_p, ny_p, used_pump = apply_active_pump_if_overlapping(
-            sub,
-            active_pump_map,
-            substance_grid,
-        )
-        if used_pump:
-            return nx_p, ny_p, True
-
-    return x, y, used_active_pump
+    return concentration
 
 
 # =========================================================
@@ -553,16 +408,18 @@ def run_simulation():
         grid,
         active_pump_settings,
     )
-    flow_field, distance_map = build_flow_field(
+    distance_map = build_distance_map(
         grid,
         despawner_coords,
     )
 
-    substances = []
+    glucose_concentration = [[0.0 for _ in range(ROWS)] for _ in range(COLS)]
+    sodium_concentration = [[0.0 for _ in range(ROWS)] for _ in range(COLS)]
     running = True
-    show_sodium = True
+    selected_substance = "glucose"
 
     grid_size = 15.0
+    font = pygame.font.Font(None, 24)
     camera_x = 0.0
     camera_y = 0.0
     panning = False
@@ -576,9 +433,10 @@ def run_simulation():
                 running = False
 
             elif event.type == pygame.KEYDOWN:
-                if event.key == pygame.K_h:
-                    show_sodium = not show_sodium
-                    print(f"Sodium Visible: {show_sodium}")
+                if event.key == pygame.K_g:
+                    selected_substance = "glucose"
+                elif event.key == pygame.K_h:
+                    selected_substance = "sodium"
 
             elif event.type == pygame.MOUSEWHEEL:
                 mx, my = pygame.mouse.get_pos()
@@ -611,52 +469,37 @@ def run_simulation():
                     camera_y += dy
                     pan_start_pos = (mx, my)
 
-        # 포도당 스폰 확률 적용
-        for sx, sy in glucose_spawner_coords:
-            if random.random() < GLUCOSE_SPAWN_PROBABILITY:
-                substances.append(Substance(sx, sy, "glucose"))
+        glucose_concentration = update_concentration(
+            glucose_concentration,
+            grid,
+            glucose_spawner_coords,
+            despawner_coords,
+            active_pumps,
+            GLUCOSE_SOURCE_RATE,
+        )
+        sodium_concentration = update_concentration(
+            sodium_concentration,
+            grid,
+            sodium_spawner_coords,
+            despawner_coords,
+            active_pumps,
+            SODIUM_SOURCE_RATE,
+        )
 
-        # 소금 스폰 확률 적용
-        for sx, sy in sodium_spawner_coords:
-            if random.random() < SODIUM_SPAWN_PROBABILITY:
-                substances.append(Substance(sx, sy, "sodium"))
-
-        substance_grid = [[[] for _ in range(ROWS)] for _ in range(COLS)]
-        for sub in substances:
-            substance_grid[sub.x][sub.y].append(sub)
-
-        future_positions = []
-        for sub in substances:
-            if grid[sub.x][sub.y] == 4:
-                continue
-            nx, ny, _ = move_substance(
-                sub,
-                grid,
-                flow_field,
-                substance_grid,
-                active_pump_map,
-            )
-            future_positions.append((sub, nx, ny))
-
-        new_substances = []
-        for sub, nx, ny in future_positions:
-            if not in_bounds(nx, ny):
-                continue
-            if grid[nx][ny] == 4:
-                continue
-            sub.x = nx
-            sub.y = ny
-            new_substances.append(sub)
-
-        substances = new_substances
+        concentrations = (
+            glucose_concentration
+            if selected_substance == "glucose"
+            else sodium_concentration
+        )
 
         draw_world(
             screen,
             grid,
             distance_map,
             active_pump_map,
-            substances,
-            show_sodium,
+            concentrations,
+            selected_substance,
+            font,
             camera_x,
             camera_y,
             grid_size,
